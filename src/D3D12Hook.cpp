@@ -192,94 +192,25 @@ static bool is_wine_on_macos() {
     return result;
 }
 
-// --- Wine/D3DMetal command queue lookup helpers (adapted from upstream PR #1589) ---
+// --- Wine/D3DMetal command queue lookup helpers ---
 //
-// D3DMetal wraps its COM objects, so the raw pointer stored inside the swapchain is often NOT
-// the same address as the ID3D12CommandQueue* we created. QueryInterface can deadlock there,
-// so instead we identify the queue by refcount: hold one extra reference on our queue, then
-// AddRef/Release each candidate pointer and see if the count moves by exactly one.
-static constexpr auto COMMAND_QUEUE_SCAN_BYTES = 512 * sizeof(void*);
+// D3DMetal's objects implement several interfaces, and the swapchain stores a pointer to another
+// interface of the queue object: near the ID3D12CommandQueue* we created, but not equal to it.
+// Look for a pointer INTO the queue object by comparing addresses only. Candidates are never called:
+// the swapchain also holds pointers that are not COM objects, and calling AddRef/Release through one
+// of those can crash the process in a way that __try/__except does not catch.
+static constexpr intptr_t WINE_CQ_MAX_DISTANCE = 0x100;
 static intptr_t s_wine_cq_delta = 0; // (our queue pointer) - (raw pointer found in the swapchain)
+static void* s_wine_cq_vtable = nullptr; // vtable of a real ID3D12CommandQueue, checked before use in present()
 
-struct HeldRefcountProbe {
-    IUnknown* object{};
-    ULONG held_refcount{};
-    bool valid{};
-};
+static bool points_into_queue(const void* candidate, const void* command_queue) {
+    const auto distance = (intptr_t)((uintptr_t)candidate - (uintptr_t)command_queue);
 
-// These helpers use __try/__except, so they must not contain C++ objects that need unwinding.
-static HeldRefcountProbe hold_refcount_probe(IUnknown* object) {
-    HeldRefcountProbe probe{};
-
-    if (object == nullptr || IsBadReadPtr(object, sizeof(void*))) {
-        return probe;
-    }
-
-    __try {
-        probe.object = object;
-        probe.held_refcount = object->AddRef();
-        probe.valid = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Invalid COM pointer, ignore
-    }
-
-    return probe;
+    return candidate != nullptr && distance > -WINE_CQ_MAX_DISTANCE && distance < WINE_CQ_MAX_DISTANCE;
 }
 
-static void release_refcount_probe(HeldRefcountProbe& probe) {
-    if (!probe.valid || probe.object == nullptr) {
-        return;
-    }
-
-    __try {
-        probe.object->Release();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Invalid COM pointer, ignore
-    }
-
-    probe.valid = false;
-    probe.object = nullptr;
-    probe.held_refcount = 0;
-}
-
-static bool matches_refcount_probe(IUnknown* candidate, const HeldRefcountProbe& probe) {
-    if (!probe.valid || candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
-        return false;
-    }
-
-    bool match = false;
-
-    __try {
-        const auto addref_result = candidate->AddRef();
-        const auto release_result = candidate->Release();
-        match = addref_result == probe.held_refcount + 1 && release_result == probe.held_refcount;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Invalid COM pointer, ignore
-    }
-
-    return match;
-}
-
-static uint32_t scan_for_refcount_match(void* object, const HeldRefcountProbe& probe) {
-    if (object == nullptr || !probe.valid) {
-        return 0;
-    }
-
-    for (auto i = 0; i < COMMAND_QUEUE_SCAN_BYTES; i += sizeof(void*)) {
-        const auto base = (uintptr_t)object + i;
-
-        if (IsBadReadPtr((void*)base, sizeof(void*))) {
-            break;
-        }
-
-        auto data = *(IUnknown**)base;
-
-        if (matches_refcount_probe(data, probe)) {
-            return i;
-        }
-    }
-
-    return 0;
+static bool is_valid_wine_queue(void* command_queue) {
+    return command_queue != nullptr && !IsBadReadPtr(command_queue, sizeof(void*)) && *(void**)command_queue == s_wine_cq_vtable;
 }
 
 // Isolated on purpose: functions containing __try/__except cannot also contain
@@ -591,10 +522,11 @@ bool D3D12Hook::hook() {
     s_wine_cq_delta = 0;
 
     const auto wine = is_wine_on_macos();
-    auto command_queue_refcount_probe = wine ? hold_refcount_probe(command_queue) : HeldRefcountProbe{};
-    utility::ScopeGuard refcount_guard{[&]() {
-        release_refcount_probe(command_queue_refcount_probe);
-    }};
+
+    if (wine) {
+        s_wine_cq_vtable = *(void**)command_queue;
+        spdlog::info("Wine: dummy swapchain {:x}, queue {:x}, queue vtable {:x}", (uintptr_t)swap_chain1, (uintptr_t)command_queue, (uintptr_t)s_wine_cq_vtable);
+    }
 
     // Find the command queue offset in the swapchain
     for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
@@ -614,26 +546,19 @@ bool D3D12Hook::hook() {
         }
     }
 
-    // Wine/D3DMetal: the queue may be stored under a different (wrapped) pointer, identify it by refcount
+    // Wine/D3DMetal: the queue may be stored as a pointer to another of its interfaces
     if (s_command_queue_offset == 0 && wine) {
-        s_command_queue_offset = scan_for_refcount_match(swap_chain1, command_queue_refcount_probe);
+        for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
+            const auto base = (uintptr_t)swap_chain1 + i;
 
-        if (s_command_queue_offset != 0) {
-            spdlog::info("Found command queue offset via Wine refcount scan: {:x}", s_command_queue_offset);
-        }
-    }
+            if (IsBadReadPtr((void*)base, sizeof(void*))) {
+                break;
+            }
 
-    // Wine/D3DMetal last resort: hardcoded offset reported in upstream PR #1589
-    if (s_command_queue_offset == 0 && wine) {
-        constexpr uint32_t WINE_D3DMETAL_CQ_OFFSET = 0x4C8;
-        const auto base = (uintptr_t)swap_chain1 + WINE_D3DMETAL_CQ_OFFSET;
-
-        if (!IsBadReadPtr((void*)base, sizeof(void*))) {
-            auto candidate = *(ID3D12CommandQueue**)base;
-
-            if (candidate != nullptr && !IsBadReadPtr((void*)candidate, sizeof(void*))) {
-                s_command_queue_offset = WINE_D3DMETAL_CQ_OFFSET;
-                spdlog::warn("Wine: using hardcoded command queue offset 0x{:x} (D3DMetal fallback)", WINE_D3DMETAL_CQ_OFFSET);
+            if (points_into_queue(*(void**)base, command_queue)) {
+                s_command_queue_offset = i;
+                spdlog::info("Wine: found command queue offset by address: {:x}", i);
+                break;
             }
         }
     }
@@ -668,9 +593,7 @@ bool D3D12Hook::hook() {
 
                 auto data = *(ID3D12CommandQueue**)pre_data;
 
-                const auto matched_by_refcount = wine && matches_refcount_probe(data, command_queue_refcount_probe);
-
-                if (data == command_queue || matched_by_refcount) {
+                if (data == command_queue || (wine && points_into_queue(data, command_queue))) {
                     // If we hook Streamline's Swapchain, the menu fails to render correctly/flickers
                     // So we switch out the swapchain with the internal one owned by Streamline
                     // Side note: Even though we are scanning for Proton here,
@@ -701,6 +624,22 @@ bool D3D12Hook::hook() {
 
     if (s_command_queue_offset == 0) {
         spdlog::error("Failed to find command queue offset");
+
+        // Log what the swapchain holds, so that the layout can be worked out from the log
+        if (wine) {
+            for (auto i = 0; i < 256 * sizeof(void*); i += sizeof(void*)) {
+                const auto base = (uintptr_t)swap_chain1 + i;
+
+                if (IsBadReadPtr((void*)base, sizeof(void*))) {
+                    break;
+                }
+
+                if (const auto value = *(uintptr_t*)base; value != 0) {
+                    spdlog::info("Wine: swapchain+{:x} = {:x}", i, value);
+                }
+            }
+        }
+
         return false;
     }
 
@@ -874,6 +813,18 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         d3d12->m_command_queue = (ID3D12CommandQueue*)((uintptr_t)d3d12->m_command_queue + s_wine_cq_delta);
     }
 
+    // Wine/D3DMetal: never draw with something that is not a command queue
+    const auto queue_ok = s_wine_cq_vtable == nullptr || is_valid_wine_queue(d3d12->m_command_queue);
+
+    if (!queue_ok) {
+        static bool logged = false;
+
+        if (!logged) {
+            logged = true;
+            spdlog::error("Wine: {:x} is not a command queue, not drawing", (uintptr_t)d3d12->m_command_queue);
+        }
+    }
+
     if (d3d12->m_swapchain_0 == nullptr) {
         d3d12->m_swapchain_0 = swap_chain;
     } else if (d3d12->m_swapchain_1 == nullptr && swap_chain != d3d12->m_swapchain_0) {
@@ -912,7 +863,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         return S_OK;
     }
 
-    if (d3d12->m_on_present) {
+    if (d3d12->m_on_present && queue_ok) {
         d3d12->m_on_present(*d3d12);
     }
 
