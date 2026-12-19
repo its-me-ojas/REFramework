@@ -1,4 +1,4 @@
-REFramework for CrossOver on Mac (D3DMetal) - experimental, unofficial
+REFramework for CrossOver on Mac (D3DMetal) - experimental 2, unofficial
 
 Tested only with PRAGMATA (Steam build 24543093) on a MacBook Air M4, macOS 27.0.1,
 CrossOver 26.3 (modified copy, D3DMetal 4.0 beta 4).
@@ -13,7 +13,7 @@ Install
 
 Uninstall: delete dinput8.dll from the game folder.
 
-Source: https://github.com/its-me-ojas/REFramework/tree/crossover-d3dmetal (commit 9f9aa991)
+Source: https://github.com/its-me-ojas/REFramework/tree/crossover-d3dmetal (commit 0f421a44)
 REFramework is by praydog and contributors: https://github.com/praydog/REFramework
 Mac fix: PR 1847 by Luminaismythorn, adapted from PR 1589 by Seraphim0916.
 The REFramework licence is included in this archive.

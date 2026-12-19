@@ -17,13 +17,15 @@ jobs:
           persist-credentials: false
       - name: Package the tested build
         run: |
-          gh run download 50524114387 -n REFramework -D artifact
+          gh run download 50533291676 -n REFramework -D artifact
           mkdir pkg && unzip -q artifact/REFramework.zip -d pkg
-          echo "a1f2f5f7899639219fd81bd1a1d1faebda7cecc319fcdc5e6a8fdaeff9649ca7  pkg/dinput8.dll" | sha256sum -c -
+          echo "f92af650ab3fe88026dd7e44fed80430dc55463a1c9f7d9c8f8fcfdc26bb0325  pkg/dinput8.dll" | sha256sum -c -
           cp README.txt LICENSE pkg/
-          (cd pkg && zip -9 ../REFramework-CrossOver-macOS-experimental-1.zip dinput8.dll reframework_revision.txt README.txt LICENSE)
+          (cd pkg && zip -9 ../REFramework-CrossOver-macOS-experimental-2.zip dinput8.dll reframework_revision.txt README.txt LICENSE)
       - name: Create the release
         run: |
-          gh release create crossover-macos-experimental-1 REFramework-CrossOver-macOS-experimental-1.zip \
-            --target 9f9aa991d03a07c778463d92e7dd43afc8efe0bc --prerelease \
-            --title "REFramework for CrossOver on Mac (experimental 1)" --notes-file NOTES.md
+          gh release create crossover-macos-experimental-2 REFramework-CrossOver-macOS-experimental-2.zip \
+            --target 0f421a446db2681aa668d5207f124f907233578a --prerelease \
+            --title "REFramework for CrossOver on Mac (experimental 2)" --notes-file NOTES.md
+      - name: Point the old release to the new one
+        run: gh release edit crossover-macos-experimental-1 --notes-file NOTES-1.md
