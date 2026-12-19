@@ -1,0 +1,29 @@
+name: Publish experimental release
+on:
+  push:
+    branches: [publish-experimental]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Package the tested build
+        run: |
+          gh run download 50524114387 -n REFramework -D artifact
+          mkdir pkg && unzip -q artifact/REFramework.zip -d pkg
+          echo "a1f2f5f7899639219fd81bd1a1d1faebda7cecc319fcdc5e6a8fdaeff9649ca7  pkg/dinput8.dll" | sha256sum -c -
+          cp README.txt LICENSE pkg/
+          (cd pkg && zip -9 ../REFramework-CrossOver-macOS-experimental-1.zip dinput8.dll reframework_revision.txt README.txt LICENSE)
+      - name: Create the release
+        run: |
+          gh release create crossover-macos-experimental-1 REFramework-CrossOver-macOS-experimental-1.zip \
+            --target 9f9aa991d03a07c778463d92e7dd43afc8efe0bc --prerelease \
+            --title "REFramework for CrossOver on Mac (experimental 1)" --notes-file NOTES.md
