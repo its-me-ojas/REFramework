@@ -213,6 +213,37 @@ static bool is_valid_wine_queue(void* command_queue) {
     return command_queue != nullptr && !IsBadReadPtr(command_queue, sizeof(void*)) && *(void**)command_queue == s_wine_cq_vtable;
 }
 
+// Creates the dummy swapchain's window on a thread of its own, which keeps it for the life of the process.
+//
+// Destroying a window that has a D3DMetal swapchain can deadlock the game: the destroying thread holds winemac's
+// window data lock and waits for win32u's client surface lock, while the game's window thread, inside GetMessage,
+// takes the two in the opposite order. A window is also destroyed when the thread that created it exits, so the
+// thread stays, and pumps messages so that nothing sent to the window has to wait.
+static HWND get_persistent_dummy_window(const WNDCLASSEX& wc) {
+    static const HWND result = [&wc]() {
+        std::promise<HWND> promise{};
+        auto future = promise.get_future();
+
+        std::thread([instance = wc.hInstance, class_name = wc.lpszClassName, promise = std::move(promise)]() mutable {
+            const auto window = ::CreateWindow(class_name, TEXT("REF DX Dummy Window"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, instance, NULL);
+            promise.set_value(window);
+
+            if (window == nullptr) {
+                return;
+            }
+
+            MSG msg{};
+            while (::GetMessage(&msg, NULL, 0, 0) > 0) {
+                ::DispatchMessage(&msg);
+            }
+        }).detach();
+
+        return future.get();
+    }();
+
+    return result;
+}
+
 // Isolated on purpose: functions containing __try/__except cannot also contain
 // C++ objects that need unwinding (e.g. std::vector, RAII guards), so this call
 // is pulled out into its own small function with no such locals.
@@ -417,7 +448,11 @@ bool D3D12Hook::hook() {
 
         ::RegisterClassEx(&wc);
 
-        hwnd = ::CreateWindow(wc.lpszClassName, TEXT("REF DX Dummy Window"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        if (is_wine_on_macos()) {
+            hwnd = get_persistent_dummy_window(wc);
+        } else {
+            hwnd = ::CreateWindow(wc.lpszClassName, TEXT("REF DX Dummy Window"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        }
 
         swap_chain_desc1.BufferCount = 3;
         swap_chain_desc1.Width = 0;
@@ -476,11 +511,11 @@ bool D3D12Hook::hook() {
     if (!any_succeed) {
         spdlog::error("Failed to create D3D12 Dummy Swap Chain");
 
-        if (hwnd) {
+        if (hwnd && !is_wine_on_macos()) {
             ::DestroyWindow(hwnd);
         }
 
-        if (wc.lpszClassName != nullptr) {
+        if (wc.lpszClassName != nullptr && !is_wine_on_macos()) {
             ::UnregisterClass(wc.lpszClassName, wc.hInstance);
         }
 
@@ -669,17 +704,21 @@ bool D3D12Hook::hook() {
 
     //suspender.resume();
 
+    // Wine/D3DMetal: keep the dummy swapchain and its window, see get_persistent_dummy_window
+    if (!wine) {
+        swap_chain1->Release();
+        swap_chain->Release();
+    }
+
     command_queue->Release();
-    swap_chain1->Release();
-    swap_chain->Release();
     device->Release();
     factory->Release();
 
-    if (hwnd) {
+    if (hwnd && !wine) {
         ::DestroyWindow(hwnd);
     }
 
-    if (wc.lpszClassName != nullptr) {
+    if (wc.lpszClassName != nullptr && !wine) {
         ::UnregisterClass(wc.lpszClassName, wc.hInstance);
     }
 
